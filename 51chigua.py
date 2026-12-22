@@ -758,11 +758,17 @@ class Spider(_BaseSpider):
         pagecount = max(pages) if pages else (pg + 1 if len(items) >= 12 else pg)
         return {'list': items, 'page': pg, 'pagecount': pagecount}
 
-    def playerContent(self, flag, id, vipFlags=None):
-        # 直链直接 parse:0 交播放器，无任何探测请求
-        play_id = str(id)
-        header = json.dumps({'User-Agent': self.headers.get('User-Agent', ''),
-                              'Referer': self.host + '/'})
+    def playerContent(self, *args, **kwargs):
+        # 双参数顺序兼容: OK影视 (flag, id, vipFlags) / 影视仓 (id, flag)
+        play_id = ''
+        for a in args:
+            if isinstance(a, str) and a.startswith('http'):
+                play_id = a
+                break
+        if not play_id:
+            play_id = str(args[1] if len(args) > 1 else (args[0] if args else ''))
+        header = {'User-Agent': self.headers.get('User-Agent', ''),
+                  'Referer': self.host + '/'}
         if re.search(r'\.(?:m3u8|mp4)(?:$|[?#])',
                      urlparse(play_id).path, re.I):
             return {'parse': 0, 'playUrl': '', 'url': play_id,
