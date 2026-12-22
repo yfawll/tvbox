@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urlparse, urljoin
 
 
 _AD_RE = re.compile('(\u5e7f\u544a|\u63a8\u5e7f|\u68cb\u724c|\u535a\u5f69|\u8d4c\u573a|\u5f69\u7968|\u5f00\u6237|\u6ce8\u518c\u9001|\u4e0b\u8f7dAPP|\u4e0b\u8f7dapp|\u5b98\u65b9\u7f51\u5740|\u6700\u65b0\u5730\u5740|\u9632\u8d70\u5931|\u70b9\u51fb\u8fdb\u5165|\u798f\u5229\u7fa4|\u52a0\u5fae\u4fe1|\u52a0QQ|telegram|\u7535\u62a5\u7fa4)', re.I)
@@ -27,8 +27,8 @@ except Exception:
     class _BaseSpider:
         def proxyUrl(self, param):
             from urllib.parse import quote as _q
-            return ('proxy://do=py&type=img&url='
-                    + _q(str(param.get('url') or ''), safe=''))
+            return ('proxy://do=py&type=' + str(param.get('type') or 'img')
+                    + '&url=' + _q(str(param.get('url') or ''), safe=''))
 
         def getProxyUrl(self, *a):
             return ''
@@ -769,11 +769,65 @@ class Spider(_BaseSpider):
             play_id = str(args[1] if len(args) > 1 else (args[0] if args else ''))
         header = {'User-Agent': self.headers.get('User-Agent', ''),
                   'Referer': self.host + '/'}
-        if re.search(r'\.(?:m3u8|mp4)(?:$|[?#])',
-                     urlparse(play_id).path, re.I):
+        if re.search(r'\.m3u8(?:$|[?#])', urlparse(play_id).path, re.I):
+            # m3u8 走 localProxy 清洗: 去自定义标签、分片补绝对路径,
+            # 解决部分壳播放器直连解析失败(能进不能播)
+            try:
+                proxy = self.proxyUrl({'type': 'm3u8', 'url': play_id})
+            except Exception:
+                proxy = ''
+            if proxy:
+                return {'parse': 0, 'playUrl': '', 'url': proxy,
+                        'header': header}
             return {'parse': 0, 'playUrl': '', 'url': play_id,
-                     'header': header}
+                    'header': header}
+        if re.search(r'\.mp4(?:$|[?#])', urlparse(play_id).path, re.I):
+            return {'parse': 0, 'playUrl': '', 'url': play_id,
+                    'header': header}
         return {'parse': 1, 'playUrl': '', 'url': play_id, 'header': header}
+
+    def _proxy_m3u8(self, url):
+        # 拉取 m3u8 并清洗: 删除非标准 #EXT-X-WJ* 标签, 分片/Key
+        # URI 补全为绝对路径, 以标准 HLS 列表返回给播放器
+        try:
+            if not url.startswith('http') and '%' in url:
+                url = unquote(url)
+            headers = {'User-Agent': self.headers.get('User-Agent', ''),
+                       'Referer': self.host + '/'}
+            if self.session is not None:
+                r = self.session.get(url, headers=headers, timeout=10)
+                text = r.text if r.status_code == 200 else ''
+            else:
+                import urllib.request as _u
+                req = _u.Request(url, headers=headers)
+                text = _u.urlopen(req, timeout=10).read().decode(
+                    'utf-8', 'ignore')
+            if '#EXTM3U' not in text:
+                return [502, 'text/plain', b'',
+                        {'Cache-Control': 'no-store'}]
+            out = []
+            for line in text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith('#EXT-X-WJ'):
+                    continue
+                if line.startswith('#'):
+                    def _abs(m):
+                        u = m.group(1)
+                        if not u.startswith('http'):
+                            u = urljoin(url, u)
+                        return 'URI="' + u + '"'
+                    out.append(re.sub(r'URI="([^"]+)"', _abs, line))
+                else:
+                    out.append(line if line.startswith('http')
+                               else urljoin(url, line))
+            body = ('\n'.join(out) + '\n').encode('utf-8')
+            return [200, 'application/vnd.apple.mpegurl', body,
+                    {'Cache-Control': 'no-store'}]
+        except Exception:
+            return [502, 'text/plain', b'',
+                    {'Cache-Control': 'no-store'}]
 
     def localProxy(self, param=None):
         try:
@@ -783,6 +837,8 @@ class Spider(_BaseSpider):
         except Exception:
             return [404, 'text/plain', b'', {}]
         url = str(param.get('url') or '')
+        if param.get('type') == 'm3u8' and url:
+            return self._proxy_m3u8(url)
         if param.get('type') != 'img' or not url:
             return [404, 'text/plain', b'', {}]
         if not url.startswith('http') and '%' in url:
